@@ -1,8 +1,10 @@
 from PyQt6.QtCore import QAbstractListModel, QModelIndex, Qt, pyqtSignal
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QPalette
+from PyQt6.QtWidgets import QApplication
 
 from ..utils import html_formatting, injector
 from ..utils.anonymizer import get_anonymizer
+from ..utils.color_utils import readable_color
 
 
 class OutputViewModel(QAbstractListModel):
@@ -75,5 +77,14 @@ class OutputViewModel(QAbstractListModel):
                 self.settings_manager,
                 f"{self.display_messages[row].priority.name.lower()}_color",
             )
-            return QColor(r, g, b)
+            # The configured colors were picked against a white pane (info is black, debug is
+            # pure blue) and are invisible under a dark theme -- nudged to stay legible rather
+            # than overridden, so a color that already works is used exactly as configured.
+            return readable_color(QColor(r, g, b), self._background())
         return None
+
+    @staticmethod
+    def _background():
+        app = QApplication.instance()
+        palette = app.palette() if app is not None else QPalette()
+        return palette.color(QPalette.ColorRole.Base)

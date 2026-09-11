@@ -16,11 +16,12 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, sync_playwright
 
+from ..database.model_enums import PostSortMethod
 from ..messaging.message import FollowStatePayload, Message
 from ..utils import injector
 from ..utils.system_util import get_data_directory
@@ -54,6 +55,22 @@ _SUBMITTED_LISTING_URL_RE = re.compile(
     r"^https://www\.reddit\.com/user/([^/?]+)/submitted/"
 )
 _SUBREDDIT_NEW_LISTING_URL_RE = re.compile(r"^https://www\.reddit\.com/r/([^/?]+)/new/")
+
+# Which listing each sort method scans, as (path segment, ?t= timeframe). Reddit orders the
+# listing itself, so a top scan needs no score data of its own -- shreddit no longer renders
+# reliable scores, which is why score-limit filtering was dropped.
+_SORT_LISTINGS: dict[PostSortMethod, tuple[str, str | None]] = {
+    PostSortMethod.NEW: ("new", None),
+    PostSortMethod.HOT: ("hot", None),
+    PostSortMethod.RISING: ("rising", None),
+    PostSortMethod.CONTROVERSIAL: ("controversial", None),
+    PostSortMethod.TOP_HOUR: ("top", "hour"),
+    PostSortMethod.TOP_DAY: ("top", "day"),
+    PostSortMethod.TOP_WEEK: ("top", "week"),
+    PostSortMethod.TOP_MONTH: ("top", "month"),
+    PostSortMethod.TOP_YEAR: ("top", "year"),
+    PostSortMethod.TOP_ALL: ("top", "all"),
+}
 
 # Empty scrolls before a listing with no end-of-listing marker is treated as finished.
 _MAX_CONSECUTIVE_EMPTY_SCROLLS = 2
@@ -193,8 +210,14 @@ class RedditSource(Protocol):
         self, name: str, since: datetime | None = None
     ) -> tuple[list[SubmissionData], bool]: ...
 
+    # A subreddit scan also picks its listing (`sort`) and how many posts to take off it
+    # (`limit`); a user scan is always /submitted/?sort=new, everything since `since`.
     def iter_subreddit_submissions(
-        self, name: str, since: datetime | None = None
+        self,
+        name: str,
+        since: datetime | None = None,
+        sort: PostSortMethod | None = None,
+        limit: int | None = None,
     ) -> tuple[list[SubmissionData], bool]: ...
 
     # Combined validate + collect in one navigation, avoiding a separate profile-page visit.
@@ -203,7 +226,11 @@ class RedditSource(Protocol):
     ) -> tuple[ValidationResult, list[SubmissionData], bool]: ...
 
     def validate_and_iter_subreddit_submissions(
-        self, name: str, since: datetime | None = None
+        self,
+        name: str,
+        since: datetime | None = None,
+        sort: PostSortMethod | None = None,
+        limit: int | None = None,
     ) -> tuple[ValidationResult, list[SubmissionData], bool]: ...
 
     def get_post(self, url: str) -> SubmissionData | None: ...
@@ -238,6 +265,15 @@ def classify_listing_url(url: str) -> tuple[str, str] | None:
     if match:
         return match.group(1), "SUBREDDIT"
     return None
+
+
+def subreddit_listing_url(name: str, sort: PostSortMethod | None = None) -> str:
+    """The listing URL a subreddit scan navigates to. Defaults to /new/ -- what every subreddit
+    scanned before per-subreddit sort settings existed, and the only ordering a date checkpoint
+    can stop a scroll on (see DownloadRunner.get_subreddit_submissions)."""
+    segment, timeframe = _SORT_LISTINGS.get(sort or PostSortMethod.NEW, ("new", None))
+    url = f"{REDDIT_BASE_URL}/r/{name}/{segment}/"
+    return f"{url}?t={timeframe}" if timeframe is not None else url
 
 
 def _scroll_label(url: str) -> str:
@@ -429,6 +465,7 @@ class BrowserRedditSource:
         self._suppress_bring_to_front = threading.Event()
         self._pump_stop = threading.Event()
         self._pump_thread = None
+        self._stopped = False
         self._user_agent: str | None = None
 
     def set_on_posts_found(
@@ -827,6 +864,12 @@ class BrowserRedditSource:
         return True
 
     def stop(self):
+        # Idempotent on purpose: shutting down is a one-way trip, and a second call would submit
+        # to an executor that's already shut down -- RuntimeError, raised out of the app's exit
+        # path where there's nothing left to handle it.
+        if self._stopped:
+            return
+        self._stopped = True
         self._pump_stop.set()
         if self._pump_thread is not None:
             self._pump_thread.join()
@@ -862,14 +905,19 @@ class BrowserRedditSource:
         return self._page
 
     def _scroll_and_collect(
-        self, page: Page, since: datetime | None
+        self, page: Page, since: datetime | None, limit: int | None = None
     ) -> tuple[list[SubmissionData], bool]:
         """
         Scrolls an endless-scroll shreddit listing (user and subreddit listings share a shape),
-        collecting posts until Reddit stops loading more or a post at or before `since` is
-        reached. `since` is naive UTC (RedditObject.date_last_download_utc) and posts' `created`
-        is aware, so it's normalized first. Returns the deduped posts and whether coverage was
-        confirmed -- False only if the iteration safety cap was hit, i.e. the scan gave up.
+        collecting posts until Reddit stops loading more, `limit` posts have been collected, or a
+        post at or before `since` is reached. `since` is naive UTC
+        (RedditObject.date_last_download_utc) and posts' `created` is aware, so it's normalized
+        first. Returns the deduped posts and whether coverage was confirmed -- False only if the
+        iteration safety cap was hit, i.e. the scan gave up.
+
+        `limit` counts posts as the listing renders them, so a gallery post counts once however
+        many images it holds, and an already-downloaded post still counts (the limit describes the
+        listing to scan, not how much new content to find).
 
         The listing's own end-of-listing marker is the one positive proof nothing more will
         load, and short-circuits without a scroll for a one-page history. An empty batch is the
@@ -900,13 +948,34 @@ class BrowserRedditSource:
             )
             return _read_posts(page), _listing_ended(page), page.url
 
+        collected: dict[str, SubmissionData] = {}
+
+        def take(posts: list[SubmissionData]) -> list[SubmissionData]:
+            """Collects the posts not seen yet, stopping at `limit`, and returns those taken.
+            Trimming here rather than at the end is what makes the limit real: each batch is
+            handed to _on_posts_collected as it's found, so a post past the limit would already
+            be queued for download by the time this method returned."""
+            taken = []
+            for post in posts:
+                if post.reddit_id in collected:
+                    continue
+                if limit is not None and len(collected) >= limit:
+                    break
+                collected[post.reddit_id] = post
+                taken.append(post)
+            return taken
+
+        def limit_reached() -> bool:
+            return limit is not None and len(collected) >= limit
+
         initial_posts, ended, url = self._run(read_state)
         label = _scroll_label(url)
-        collected: dict[str, SubmissionData] = {
-            post.reddit_id: post for post in initial_posts
-        }
-        if collected and self._on_posts_collected is not None:
-            self._on_posts_collected(list(collected.values()))
+        taken = take(initial_posts)
+        if taken and self._on_posts_collected is not None:
+            self._on_posts_collected(taken)
+        if limit_reached():
+            Message.send_scroll_status(f"{label}: collected {limit} posts, stopping")
+            return list(collected.values()), True
         if ended:
             Message.send_scroll_status(
                 f"{label}: end-of-listing marker present, no scroll needed"
@@ -937,11 +1006,14 @@ class BrowserRedditSource:
                 f"{label}: scrolling ({idx + 1}/{const.MAX_SCROLL_ITERATIONS})..."
             )
             batch, ended, url = self._run(scroll_and_read)
-            new_posts = [post for post in batch if post.reddit_id not in collected]
-            for post in new_posts:
-                collected[post.reddit_id] = post
+            new_posts = take(batch)
             if new_posts and self._on_posts_collected is not None:
                 self._on_posts_collected(new_posts)
+            if limit_reached():
+                Message.send_scroll_status(
+                    f"{label}: collected {limit} posts, stopping"
+                )
+                return list(collected.values()), True
             if ended:
                 Message.send_scroll_status(
                     f"{label}: reached end-of-listing marker, stopping"
@@ -980,22 +1052,29 @@ class BrowserRedditSource:
     @staticmethod
     def _same_listing(page: Page, url: str) -> bool:
         """Host+path only, since reddit appends its own query strings (matches the
-        post-goto diagnostic in _goto_and_wait)."""
+        post-goto diagnostic in _goto_and_wait) -- except `t`, which picks a top listing's
+        timeframe and so is part of which listing this is. Without it, r/x/top/?t=month would
+        count as already-open while the page still showed last week's top posts."""
         requested, actual = urlsplit(url), urlsplit(page.url)
-        return (requested.netloc, requested.path.rstrip("/")) == (
+        if (requested.netloc, requested.path.rstrip("/")) != (
             actual.netloc,
             actual.path.rstrip("/"),
-        )
+        ):
+            return False
+        requested_timeframe = parse_qs(requested.query).get("t")
+        if requested_timeframe is None:
+            return True
+        return parse_qs(actual.query).get("t") == requested_timeframe
 
     def _collect_listing(
-        self, url: str, since: datetime | None
+        self, url: str, since: datetime | None, limit: int | None = None
     ) -> tuple[list[SubmissionData], bool]:
         self._check_should_continue()
         page = self._run(self._get_page)
         with self._suppressed_ambient():
             if not self._run(self._same_listing, page, url):
                 self._run(self._goto_and_wait, page, url)
-            return self._scroll_and_collect(page, since)
+            return self._scroll_and_collect(page, since, limit)
 
     def iter_user_submissions(
         self, name: str, since: datetime | None = None
@@ -1008,11 +1087,15 @@ class BrowserRedditSource:
             return self._collect_listing(url, since)
 
     def iter_subreddit_submissions(
-        self, name: str, since: datetime | None = None
+        self,
+        name: str,
+        since: datetime | None = None,
+        sort: PostSortMethod | None = None,
+        limit: int | None = None,
     ) -> tuple[list[SubmissionData], bool]:
-        url = f"https://www.reddit.com/r/{name}/new/"
+        url = subreddit_listing_url(name, sort)
         with self._locked_page("iter_subreddit_submissions", name):
-            return self._collect_listing(url, since)
+            return self._collect_listing(url, since, limit)
 
     def validate_user(self, name: str) -> ValidationResult:
         url = f"https://www.reddit.com/user/{name}/"
@@ -1070,14 +1153,18 @@ class BrowserRedditSource:
             return self._validate_and_collect_listing(url, since)
 
     def validate_and_iter_subreddit_submissions(
-        self, name: str, since: datetime | None = None
+        self,
+        name: str,
+        since: datetime | None = None,
+        sort: PostSortMethod | None = None,
+        limit: int | None = None,
     ) -> tuple[ValidationResult, list[SubmissionData], bool]:
-        url = f"https://www.reddit.com/r/{name}/new/"
+        url = subreddit_listing_url(name, sort)
         with self._locked_page("validate_and_iter_subreddit_submissions", name):
-            return self._validate_and_collect_listing(url, since)
+            return self._validate_and_collect_listing(url, since, limit)
 
     def _validate_and_collect_listing(
-        self, url: str, since: datetime | None
+        self, url: str, since: datetime | None, limit: int | None = None
     ) -> tuple[ValidationResult, list[SubmissionData], bool]:
         """One navigation serves both validation and the scrape: the listing page shows the same
         404/private/suspended copy as the profile page."""
@@ -1103,7 +1190,7 @@ class BrowserRedditSource:
             validation = self._run(self._check_validity, page)
             if not validation.valid:
                 return validation, [], False
-            posts, coverage_confirmed = self._scroll_and_collect(page, since)
+            posts, coverage_confirmed = self._scroll_and_collect(page, since, limit)
             return validation, posts, coverage_confirmed
 
     def get_post(self, url: str) -> SubmissionData | None:

@@ -12,7 +12,9 @@ from DownloaderForReddit.core.reddit_source import (
     StopRequestedError,
     ValidationError,
     ValidationResult,
+    subreddit_listing_url,
 )
+from DownloaderForReddit.database.model_enums import PostSortMethod
 
 # Captured from the real rendered DOM of three profile submitted-listings (usernames anonymized,
 # post ids left as reddit returned them). These are the pages that must be told apart: a history
@@ -336,6 +338,100 @@ def test_scroll_and_collect_raises_immediately_when_stop_is_requested():
         source._scroll_and_collect(page, since=None)
 
     assert page.scrolls == 0
+
+
+def test_stop_is_idempotent():
+    """Regression test: the window's shutdown path could run twice (close() ended in
+    super().close(), whose close event called close() again), and the second stop() submitted to
+    an executor it had already shut down -- RuntimeError out of File > Exit. No browser is
+    launched here, so _stop_impl no-ops on a None context."""
+    source = BrowserRedditSource()
+    source.stop()
+
+    source.stop()  # must not raise "cannot schedule new futures after shutdown"
+
+
+def test_subreddit_listing_url_defaults_to_the_new_listing():
+    assert subreddit_listing_url("example_subreddit") == SUBREDDIT_LISTING_URL
+    assert (
+        subreddit_listing_url("example_subreddit", PostSortMethod.NEW)
+        == SUBREDDIT_LISTING_URL
+    )
+
+
+def test_subreddit_listing_url_builds_a_top_listing_with_its_timeframe():
+    assert (
+        subreddit_listing_url("example_subreddit", PostSortMethod.TOP_MONTH)
+        == "https://www.reddit.com/r/example_subreddit/top/?t=month"
+    )
+    assert (
+        subreddit_listing_url("example_subreddit", PostSortMethod.HOT)
+        == "https://www.reddit.com/r/example_subreddit/hot/"
+    )
+
+
+def test_scroll_and_collect_stops_once_the_post_limit_is_reached():
+    page = FakePage(
+        [[raw_post(f"t3_{n}") for n in range(5)]],
+        ended_after=None,
+        url=SUBREDDIT_LISTING_URL,
+    )
+
+    posts, confirmed = BrowserRedditSource()._scroll_and_collect(
+        page, since=None, limit=3
+    )
+
+    assert (len(posts), confirmed, page.scrolls) == (3, True, 0)
+
+
+def test_scroll_and_collect_never_queues_posts_beyond_the_limit():
+    """The limit has to be applied as each batch is collected, not to the returned list: batches
+    are handed to _on_posts_collected (which queues them for download) while the scroll is still
+    running, so a post trimmed only at the end would already be downloading."""
+    page = FakePage(
+        [[raw_post("t3_a")], [raw_post("t3_a"), raw_post("t3_b"), raw_post("t3_c")]],
+        url=SUBREDDIT_LISTING_URL,
+    )
+    source = BrowserRedditSource()
+    queued = []
+    source.set_on_posts_collected(lambda batch: queued.extend(batch))
+
+    posts, _confirmed = source._scroll_and_collect(page, since=None, limit=2)
+
+    assert [post.reddit_id for post in queued] == ["a", "b"]
+    assert len(posts) == 2
+
+
+def test_scroll_and_collect_without_a_limit_collects_the_whole_listing():
+    page = FakePage(
+        [[raw_post(f"t3_{n}") for n in range(5)]],
+        ended_after=0,
+        url=SUBREDDIT_LISTING_URL,
+    )
+
+    posts, confirmed = BrowserRedditSource()._scroll_and_collect(page, since=None)
+
+    assert (len(posts), confirmed) == (5, True)
+
+
+def test_same_listing_tells_two_top_timeframes_apart():
+    """Reddit appends its own query strings, so _same_listing ignores the query -- except `t`,
+    which is what makes r/x/top/?t=month a different listing from r/x/top/?t=week rather than the
+    same page already open."""
+    page = FakePage([[]], url="https://www.reddit.com/r/example_subreddit/top/?t=week")
+
+    assert not BrowserRedditSource._same_listing(
+        page, "https://www.reddit.com/r/example_subreddit/top/?t=month"
+    )
+    assert BrowserRedditSource._same_listing(
+        page, "https://www.reddit.com/r/example_subreddit/top/?t=week"
+    )
+
+
+def test_same_listing_still_ignores_reddits_own_query_strings():
+    page = FakePage([[]], url=f"{SUBREDDIT_LISTING_URL}?feedViewType=cardView")
+
+    assert BrowserRedditSource._same_listing(page, SUBREDDIT_LISTING_URL)
 
 
 class FakeLocator:

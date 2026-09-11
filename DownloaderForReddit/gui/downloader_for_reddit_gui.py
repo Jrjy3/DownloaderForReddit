@@ -60,6 +60,7 @@ from ..database.models import (
     RedditObjectList,
     Subreddit,
     User,
+    is_scan_managed,
 )
 from ..gui import message_dialogs
 from ..gui.about_dialog import AboutDialog
@@ -72,6 +73,7 @@ from ..gui.export_wizard import ExportWizard
 from ..gui.ffmpeg_info_dialog import FfmpegInfoDialog
 from ..gui.invalid_reddit_object_dialog import InvalidObject, InvalidRedditObjectDialog
 from ..gui.settings.settings_dialog import SettingsDialog
+from ..gui.subreddit_settings_dialog import SubredditSettingsDialog
 from ..gui.tryitandsee_mine_download_status_dialog import (
     DownloadStatusDialog,  # [mine] feat(gui): download status window
 )
@@ -170,6 +172,8 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
         # triggers once per distinct url, the same way _dispatch_feed_exhausted's own
         # exhaustedUrl guards its report to once per url.
         self._last_scroll_trigger_url = None
+        # Guards _shutdown against a second close event -- see closeEvent.
+        self._shutdown_complete = False
         self.tray_icon_image = QIcon(
             QPixmap("Resources/Images/RedditDownloaderIcon.png").scaled(48, 48)
         )
@@ -788,6 +792,14 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
             lambda: self.force_mark_checked(enable_download_ro_ids),
         )
 
+        # Subreddits only: a user's listing is always scanned as /submitted/?sort=new.
+        if object_type == "SUBREDDIT":
+            subreddit_settings = menu.addAction(
+                "Subreddit Settings",
+                lambda: self.open_subreddit_settings_dialog(enable_download_ro_ids),
+            )
+            subreddit_settings.setDisabled(not enable_download_ro_ids)
+
         # [mine] feat(gui): "Mark as Followed"/"Mark as Unfollowed" toggle -- active tracks whether
         # the dedicated downloader account follows this user; meaningless for subreddits, which
         # are never followed.
@@ -831,6 +843,15 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
                 ro.download_enabled = not ro.download_enabled
             session.commit()
         self.refresh_list_models()
+
+    # [mine] feat(gui): per-subreddit sort/post-limit settings, replacing the per-object settings
+    # dialog that a71f83b removed as dead -- these two fields are live again for subreddit scans.
+    def open_subreddit_settings_dialog(self, ro_ids):
+        if not ro_ids:
+            return
+        dialog = SubredditSettingsDialog(ro_ids, parent=self)
+        if dialog.exec():
+            self.refresh_list_models()
 
     def force_mark_checked(self, ro_ids):
         with self.db_handler.get_scoped_session() as session:
@@ -1761,13 +1782,21 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
                     func.lower(User.name).in_(authors),
                 )
             }
+            # A subreddit with a post limit or a non-New sort is scan-managed: its downloads come
+            # from an explicit scan of the listing it names, so ambient browsing must not keep
+            # queueing posts past that limit as the person scrolls (see RedditObject.scan_managed).
             tracked_subreddits = {
                 name
-                for (name,) in session.query(func.lower(Subreddit.name)).filter(
+                for (name, sort, post_limit) in session.query(
+                    func.lower(Subreddit.name),
+                    Subreddit.post_sort_method,
+                    Subreddit.post_limit,
+                ).filter(
                     Subreddit.significant == True,
                     Subreddit.download_enabled == True,
                     func.lower(Subreddit.name).in_(subreddits),
                 )
+                if not is_scan_managed(sort, post_limit)
             }
         matches = [
             post
@@ -2054,16 +2083,23 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
         )
 
     def closeEvent(self, event):
-        """
-        As absolutely ridiculous as this is, for some reason if this close event is not set, PyQt outputs a QThread
-        error on application close stating that a thread has been destroyed while still running.  I'm not sure if
-        having to call this event gives what ever thread it is a couple more nanoseconds to close or if the universe
-        thought I had too much hair and decided I should pull it out whilst tracking this problem down.  Either way,
-        this useless method stays.
-        """
-        self.close()
+        """Shutdown runs from here, not from a close() override.
 
-    def close(self):
+        It used to be both: close() did the teardown and ended with super().close(), which makes
+        Qt deliver a close event, whose handler called close() again -- so File > Exit tore
+        everything down twice and died on the second pass (BrowserRedditSource.stop() submitting
+        to its own already-shut-down executor). Qt calls this once per close, however the close
+        was started, so the menu item, the tray Exit and the window's X all land here exactly once.
+        """
+        self._shutdown()
+        super().closeEvent(event)
+
+    def _shutdown(self):
+        # Guarded as well as being called from one place: Qt can deliver a second close event
+        # (e.g. quit while a close is already in flight), and none of this is safe to repeat.
+        if self._shutdown_complete:
+            return
+        self._shutdown_complete = True
         self.receiver.stop_run()
         self.download_runner.stop_pool()
         # download_runner's own QThread (dispatches start_batch calls) -- quit()/wait() are called
@@ -2076,7 +2112,6 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
         self.settings_manager.save_all()
         if injector.reddit_source is not None:
             injector.reddit_source.stop()
-        super().close()
 
     def save_main_window_settings(self):
         self.settings_manager.main_window_geom["width"] = self.width()

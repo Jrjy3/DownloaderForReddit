@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from DownloaderForReddit.core.download.downloader import Downloader
 
+from ..database.model_enums import PostSortMethod
 from ..database.models import (
     Content,
     DownloadSession,
@@ -826,11 +827,17 @@ class DownloadRunner(QObject):
             f"{prefix}Downloading subreddit: {subreddit.name}"
         )  # [mine] GUI progress logging
         coverage = {"confirmed": False}
+        sort = subreddit.post_sort_method or PostSortMethod.NEW
+        # The checkpoint is a date, so it can only stop a scroll on a date-ordered listing. Top/
+        # hot/rising order by score, where an old post can render first and would end the scan on
+        # its first batch. Those listings stop on the post limit instead.
+        since = subreddit.date_last_download_utc if sort == PostSortMethod.NEW else None
+        post_limit = subreddit.post_limit or None
 
         def source_method(name):
             result, submissions, coverage["confirmed"] = (
                 self.reddit_source.validate_and_iter_subreddit_submissions(
-                    name, subreddit.date_last_download_utc
+                    name, since, sort=sort, limit=post_limit
                 )
             )
             return result, submissions

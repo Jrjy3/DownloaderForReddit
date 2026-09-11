@@ -273,13 +273,23 @@ class RedditObjectList(BaseModel):
             setattr(reddit_object, key, value)
 
 
+def is_scan_managed(post_sort_method, post_limit):
+    """Module-level so the ambient matcher can apply the same rule to a query's raw columns
+    without building ORM instances for every tracked object on every scroll."""
+    return bool(post_limit) or (
+        post_sort_method is not None and post_sort_method != PostSortMethod.NEW
+    )
+
+
 class RedditObject(BaseModel):
     __tablename__ = "reddit_object"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(collation="NOCASE"))
     date_created = Column(DateTime, nullable=True)
-    post_limit = Column(SmallInteger, default=25)
+    # NULL and 0 both mean "no limit". Read only by subreddit scans (see
+    # DownloadRunner.get_subreddit_submissions); a user scan always takes everything new.
+    post_limit = Column(SmallInteger, default=None)
     post_score_limit = Column(Integer, default=1000)
     post_score_limit_operator = Column(
         Enum(LimitOperator), default=LimitOperator.NO_LIMIT
@@ -501,6 +511,35 @@ class RedditObject(BaseModel):
 
     def set_date_last_download_utc(self, commit=True):
         self.date_last_download_utc = datetime.now(UTC).replace(tzinfo=None)
+        if commit:
+            self.get_session().commit()
+
+    @property
+    def scan_managed(self):
+        """True when this object's downloads are meant to come from an explicit scan of a chosen
+        listing rather than from whatever ambient browsing happens to render. Ambient discovery
+        has no listing and no ordering of its own, so it can honor neither setting -- left
+        running, it would keep queueing posts past the post limit as the person scrolls."""
+        return is_scan_managed(self.post_sort_method, self.post_limit)
+
+    def apply_scan_settings(self, sort=None, post_limit=None, commit=True):
+        """Sets which listing a scan reads and how many posts it takes. None for either means
+        "leave that one as it is", so the settings dialog can edit several objects at once
+        without flattening the fields the user didn't touch.
+
+        Switching back to NEW clears the coverage checkpoint: a non-NEW scan stamps it having
+        covered only that listing's top N posts, so leaving it set would make the next /new/ scan
+        stop at a date nothing ever enumerated back to, silently skipping everything older.
+        """
+        if sort is not None:
+            if (
+                sort == PostSortMethod.NEW
+                and self.post_sort_method != PostSortMethod.NEW
+            ):
+                self.date_last_download_utc = None
+            self.post_sort_method = sort
+        if post_limit is not None:
+            self.post_limit = post_limit or None
         if commit:
             self.get_session().commit()
 
