@@ -71,7 +71,10 @@ from ..gui.database_views.database_statistics_dialog import DatabaseStatisticsDi
 from ..gui.existing_reddit_object_add_dialog import ExistingRedditObjectAddDialog
 from ..gui.export_wizard import ExportWizard
 from ..gui.ffmpeg_info_dialog import FfmpegInfoDialog
-from ..gui.invalid_reddit_object_dialog import InvalidObject, InvalidRedditObjectDialog
+from ..gui.invalid_reddit_object_dialog import (
+    InvalidObjectTracker,
+    InvalidRedditObjectDialog,
+)
 from ..gui.settings.settings_dialog import SettingsDialog
 from ..gui.subreddit_settings_dialog import SubredditSettingsDialog
 from ..gui.tryitandsee_mine_download_status_dialog import (
@@ -159,7 +162,8 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
         self.progress_limit = 0
         self.progress = 0
         self.running = False
-        self.invalid_list = []
+        # Reports each invalid/forbidden object once per app run -- see InvalidObjectTracker.
+        self.invalid_tracker = InvalidObjectTracker()
         self.db_handler = injector.get_database_handler()
         # Tracks, per tracked username, the current run of consecutive already-known posts seen
         # in DOM order while ambient-browsing their profile -- see _match_and_queue_ambient_posts.
@@ -1466,9 +1470,7 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
             reddit_object = session.query(RedditObject).get(reddit_object_id)
             if reddit_object is None:
                 return
-            self.invalid_list.append(
-                InvalidObject(reddit_object.name, reddit_object.id, "deleted")
-            )
+            self.invalid_tracker.add(reddit_object.id, reddit_object.name, "deleted")
 
     def remove_forbidden_reddit_object(self, reddit_object_id):
         """
@@ -1481,8 +1483,8 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
             reddit_object = session.query(RedditObject).get(reddit_object_id)
             if reddit_object is None:
                 return
-            self.invalid_list.append(
-                InvalidObject(reddit_object.name, reddit_object.id, "suspended/banned")
+            self.invalid_tracker.add(
+                reddit_object.id, reddit_object.name, "suspended/banned"
             )
 
     def remove_problem_reddit_object(self, reddit_object_id, rename, reason):
@@ -2012,20 +2014,20 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
 
     def check_invalid(self):
         # [mine] feat(settings): add toggle to skip invalid reddit object dialog after download
-        if not self.settings_manager.show_invalid_reddit_object_dialog:
+        # take() empties the queue however this run ends -- the queue used to be a list that was
+        # only ever appended to, so every run re-showed every object collected since launch.
+        invalid = self.invalid_tracker.take()
+        if not self.settings_manager.show_invalid_reddit_object_dialog or not invalid:
             return
-        if len(self.invalid_list) > 0:
-            dialog = InvalidRedditObjectDialog(self.invalid_list)
-            dialog.exec()
-            for ro in dialog.invalid_ros:
-                if ro.remove:
-                    if ro.status == "deleted":
-                        rename = (
-                            self.settings_manager.rename_invalidated_download_folders
-                        )
-                    else:
-                        rename = False
-                    self.remove_problem_reddit_object(ro.id, rename, ro.status)
+        dialog = InvalidRedditObjectDialog(invalid)
+        dialog.exec()
+        for ro in dialog.invalid_ros:
+            if ro.remove:
+                if ro.status == "deleted":
+                    rename = self.settings_manager.rename_invalidated_download_folders
+                else:
+                    rename = False
+                self.remove_problem_reddit_object(ro.id, rename, ro.status)
 
     def setup_run_timer(self):
         """
