@@ -2019,7 +2019,10 @@ class DownloaderForRedditGUI(QMainWindow, Ui_MainWindow):
         invalid = self.invalid_tracker.take()
         if not self.settings_manager.show_invalid_reddit_object_dialog or not invalid:
             return
-        dialog = InvalidRedditObjectDialog(invalid)
+        dialog = InvalidRedditObjectDialog(
+            invalid,
+            rename_folders=self.settings_manager.rename_invalidated_download_folders,
+        )
         dialog.exec()
         for ro in dialog.invalid_ros:
             if ro.remove:
